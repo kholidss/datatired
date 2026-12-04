@@ -250,8 +250,19 @@ struct HistoryDlg {
 /// Waiting for "Ignore Unsubmitted Changes" confirmation.
 enum Confirm {
     Grid(GridTarget, Vec<GridAction>),
-    CloseTab(u64),
+    CloseTabs(Vec<u64>),
     CloseResult(u64),
+}
+
+/// Editor tab context menu commands (DataGrip's tab popup).
+#[derive(Clone, Copy, PartialEq)]
+enum TabCmd {
+    Close,
+    Others,
+    All,
+    Left,
+    Right,
+    Pin,
 }
 
 enum Ask {
@@ -408,6 +419,8 @@ pub struct Workspace {
     sources: Vec<Source>,
     tabs: Vec<Tab>,
     active: usize,
+    /// Pinned tab ids: kept at the front of the strip and spared by Close Other / All / Left / Right.
+    pinned: HashSet<u64>,
     services: Services,
     expanded: HashSet<String>,
     selected: Option<String>,
@@ -492,6 +505,7 @@ impl Workspace {
             sources,
             tabs: vec![],
             active: 0,
+            pinned: HashSet::new(),
             services: Services::default(),
             expanded: HashSet::new(),
             selected: None,
@@ -848,6 +862,7 @@ impl Workspace {
                 }
                 RunItem::Result(rs) => {
                     let mut grid = Grid::default();
+                    grid.results = true;
                     grid.set(rs);
                     new_results.push(grid);
                 }
@@ -2023,6 +2038,7 @@ impl Workspace {
         let strip = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
         let mut close = None;
         let mut clicked = None;
+        let mut cmd = None;
         let titles = self.tab_titles();
         // tabs overflowing the strip scroll horizontally (wheel or trackpad), clipped short of the ⋮ button
         let galleys: Vec<_> = titles.iter().map(|(_, t)| ui.painter().layout_no_wrap(t.clone(), ui_font(13.0), TEXT)).collect();
@@ -2048,17 +2064,55 @@ impl Workspace {
                 ui.painter().galley(pos2(r.left() + 30.0, r.center().y - g.size().y / 2.0), g, col);
                 let cr = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(16.0, 16.0));
                 let cresp = ui.interact(cr, Id::new(("tabx", t.id())), Sense::CLICK);
-                if i == self.active || resp.hovered() || cresp.hovered() {
+                // a pinned tab shows its pin in place of the close button; clicking it unpins
+                let pinned = self.pinned.contains(&t.id());
+                if pinned || i == self.active || resp.hovered() || cresp.hovered() {
                     if cresp.hovered() {
                         ui.painter().rect_filled(cr, CornerRadius::same(3), TOOLBAR_HOVER);
                     }
-                    paint_icon_tinted(ui, cr, ic::CLOSE_SMALL, TEXT_MUTED);
+                    paint_icon_tinted(ui, cr, if pinned { ic::PIN } else { ic::CLOSE_SMALL }, TEXT_MUTED);
                 }
-                if cresp.clicked() || resp.middle_clicked() {
+                if cresp.clicked() && pinned {
+                    cmd = Some((i, TabCmd::Pin));
+                } else if cresp.clicked() || resp.middle_clicked() {
                     close = Some(i);
                 } else if resp.clicked() {
                     clicked = Some(i);
                 }
+                let n = self.tabs.len();
+                context_menu(&resp, |ui| {
+                    ui.set_min_width(240.0);
+                    for (c, text, key, on) in [
+                        (TabCmd::Close, "Close", "⌘W", true),
+                        (TabCmd::Others, "Close Other Tabs", "", n > 1),
+                        (TabCmd::All, "Close All Tabs", "", true),
+                        (TabCmd::Left, "Close Tabs to the Left", "", i > 0),
+                        (TabCmd::Right, "Close Tabs to the Right", "", i + 1 < n),
+                    ] {
+                        if menu_item(ui, None, text, key, on) {
+                            cmd = Some((i, c));
+                        }
+                    }
+                    ui.separator();
+                    if menu_item(ui, None, "Copy Path/Reference", "", true) {
+                        ui.ctx().copy_text(match t {
+                            Tab::Console(c) => c.path.display().to_string(),
+                            Tab::File(f) => f.path.display().to_string(),
+                            Tab::Data(d) if self.driver(d.ds) == Driver::Postgres => d.coll.clone(),
+                            Tab::Data(d) => format!("{}.{}", d.db, d.coll),
+                        });
+                    }
+                    // split editors aren't in DataTired yet
+                    ui.separator();
+                    menu_item(ui, Some(ic::SPLIT_VERTICALLY), "Split Right", "", false);
+                    menu_item(ui, None, "Split and Move Right", "", false);
+                    menu_item(ui, Some(ic::SPLIT_HORIZONTALLY), "Split Down", "", false);
+                    menu_item(ui, None, "Split and Move Down", "", false);
+                    ui.separator();
+                    if menu_item(ui, None, if pinned { "Unpin Tab" } else { "Pin Tab" }, "", true) {
+                        cmd = Some((i, TabCmd::Pin));
+                    }
+                });
                 x += w + 6.0;
             }
         });
@@ -2069,8 +2123,14 @@ impl Workspace {
             icon_btn(ui, ic::MORE_VERTICAL, "");
         });
         if let Some(i) = close {
-            self.close_tab(i);
+            self.tab_cmd(i, TabCmd::Close);
             return;
+        }
+        if let Some((i, c)) = cmd {
+            self.tab_cmd(i, c);
+            if self.tabs.is_empty() {
+                return;
+            }
         }
         let body = Rect::from_min_max(pos2(rect.left(), strip.bottom()), rect.max - vec2(0.0, 6.0));
         let ctx = ui.ctx().clone();
@@ -2372,14 +2432,54 @@ impl Workspace {
             .collect()
     }
 
-    fn close_tab(&mut self, i: usize) {
-        if let Tab::Data(d) = &self.tabs[i]
-            && d.grid.dirty()
-        {
-            self.confirm = Some(Confirm::CloseTab(d.id));
+    /// Closes tabs by id; data editors with unsubmitted changes stay open until confirmed together.
+    fn close_tabs(&mut self, ids: Vec<u64>) {
+        let mut dirty = vec![];
+        for id in ids {
+            let Some(i) = self.tabs.iter().position(|t| t.id() == id) else { continue };
+            match &self.tabs[i] {
+                Tab::Data(d) if d.grid.dirty() => dirty.push(id),
+                _ => self.do_close_tab(i),
+            }
+        }
+        if !dirty.is_empty() {
+            self.confirm = Some(Confirm::CloseTabs(dirty));
+        }
+    }
+
+    fn tab_cmd(&mut self, i: usize, cmd: TabCmd) {
+        if cmd == TabCmd::Pin {
+            let id = self.tabs[i].id();
+            let active = self.tabs.get(self.active).map(Tab::id);
+            if !self.pinned.remove(&id) {
+                self.pinned.insert(id);
+            }
+            // pinning appends to the pinned group, unpinning puts the tab right after it
+            let t = self.tabs.remove(i);
+            let at = self.tabs.iter().filter(|t| self.pinned.contains(&t.id())).count();
+            self.tabs.insert(at, t);
+            self.active = self.tabs.iter().position(|t| Some(t.id()) == active).unwrap_or(0);
             return;
         }
-        self.do_close_tab(i);
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|&(j, t)| match cmd {
+                TabCmd::Close => j == i,
+                _ if self.pinned.contains(&t.id()) => false,
+                TabCmd::Others => j != i,
+                TabCmd::Left => j < i,
+                TabCmd::Right => j > i,
+                _ => true,
+            })
+            .map(|(_, t)| t.id())
+            .collect();
+        // the clicked tab takes over when the active one goes away
+        if cmd != TabCmd::Close && self.tabs.get(self.active).is_some_and(|t| ids.contains(&t.id())) {
+            self.active = i;
+        }
+        self.close_tabs(ids);
     }
 
     fn do_close_tab(&mut self, i: usize) {
@@ -2392,6 +2492,7 @@ impl Workspace {
         }
         let id = self.tabs[i].id();
         self.services.sessions.retain(|s| s.key != id);
+        self.pinned.remove(&id);
         self.tabs.remove(i);
         if self.active >= i && self.active > 0 {
             self.active -= 1;
@@ -2566,6 +2667,7 @@ impl Workspace {
                     .min(self.services.results.len());
             }
         }
+        ui.painter().hline(right.x_range(), strip.bottom() - 0.5, Stroke::new(1.0, BORDER));
         let content = Rect::from_min_max(pos2(right.left(), strip.bottom()), right.max);
         if self.services.active == 0 {
             self.output_view(ui, content);
@@ -3206,9 +3308,11 @@ impl Workspace {
                     d.grid.server_sort = parse_sort(&d.sort, pg);
                 }
             }
-            (Confirm::CloseTab(id), true) => {
-                if let Some(i) = self.tabs.iter().position(|t| t.id() == id) {
-                    self.do_close_tab(i);
+            (Confirm::CloseTabs(ids), true) => {
+                for id in ids {
+                    if let Some(i) = self.tabs.iter().position(|t| t.id() == id) {
+                        self.do_close_tab(i);
+                    }
                 }
             }
             (Confirm::CloseResult(id), true) => {
@@ -3332,7 +3436,7 @@ impl Workspace {
             self.act(ctx, Action::Ddl(ds, db, coll, to));
         }
         if close && !self.tabs.is_empty() {
-            self.close_tab(self.active);
+            self.tab_cmd(self.active.min(self.tabs.len() - 1), TabCmd::Close);
         }
         if search {
             self.search = Some(String::new());

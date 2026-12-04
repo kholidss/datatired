@@ -139,8 +139,15 @@ pub struct Grid {
     /// Per added row: the values it was cloned from (Clone Row), for display and value types.
     added_src: Vec<Document>,
     pub deleted: HashSet<usize>,
-    /// Client-side sort for read-only results.
+    /// Client-side sort for read-only results and console results.
     local_sort: Option<(String, bool)>,
+    /// Console result (Services): sorted client-side like DataGrip's query results (its ORDER BY
+    /// sorting model needs a table editor).
+    pub results: bool,
+    /// Local filter (header funnel): column → cell texts that stay visible; never an empty set.
+    local_filter: HashMap<String, HashSet<String>>,
+    /// Open local filter popup: (column, search text, anchor, opened this frame).
+    filter_popup: Option<(String, String, egui::Pos2, bool)>,
     /// Current server sort shown in the header for the data editor.
     pub server_sort: Option<(String, i32)>,
     expanded: HashSet<String>,
@@ -182,6 +189,7 @@ impl Grid {
         }
         self.cols = if rs.sql() { rs.cols.iter().map(|c| c.0.clone()).collect() } else { columns(&rs.docs) };
         self.col_meta = col_meta(&self.cols, &rs);
+        self.local_filter.retain(|c, _| self.cols.contains(c));
         self.rs = Some(rs);
         self.loading = false;
         self.error = None;
@@ -214,13 +222,21 @@ impl Grid {
             let q = q.to_lowercase();
             order.retain(|&i| rs.docs[i].values().any(|v| plain(v).to_lowercase().contains(&q)));
         }
+        order.retain(|&i| self.local_filter.iter().all(|(c, ok)| ok.contains(&filter_key(rs.docs[i].get(c)))));
         if let Some((col, asc)) = &self.local_sort {
+            let numeric = self.numeric_col(col);
             order.sort_by(|&a, &b| {
-                let o = cmp_bson(rs.docs[a].get(col), rs.docs[b].get(col));
+                let o = cmp_cell(numeric, rs.docs[a].get(col), rs.docs[b].get(col));
                 if *asc { o } else { o.reverse() }
             });
         }
         self.order = order;
+    }
+
+    /// SQL column of a numeric type: its values arrive as server text but sort as numbers.
+    fn numeric_col(&self, col: &str) -> bool {
+        self.rs.as_ref().is_some_and(|r| r.sql())
+            && self.cols.iter().position(|c| c == col).and_then(|j| self.col_meta.get(j)).is_some_and(|m| is_numeric(&m.1))
     }
 
     pub fn pending_edits(&self) -> Vec<Edit> {
@@ -591,6 +607,9 @@ impl Grid {
                 editor::code_view(ui, id.with("text"), &text_json(&docs, &self.cols), Lang::Json);
             }
         });
+        if self.view == View::Table && !self.transpose {
+            self.local_filter_ui(ui, id);
+        }
         self.pager(ui, rect, &mut acts);
         if querying {
             querying_overlay(ui, rect);
@@ -622,8 +641,11 @@ impl Grid {
         let mut commit: Option<(usize, String, String)> = None;
         let mut cancel_edit = false;
         let mut menu: Option<CellMenu> = None;
+        let server = editable && !self.results;
         let sort_state =
-            if editable { self.server_sort.clone() } else { self.local_sort.as_ref().map(|(c, a)| (c.clone(), if *a { 1 } else { -1 })) };
+            if server { self.server_sort.clone() } else { self.local_sort.as_ref().map(|(c, a)| (c.clone(), if *a { 1 } else { -1 })) };
+        let local_filter = &self.local_filter;
+        let mut open_filter: Option<(String, egui::Pos2)> = None;
         // range selection: rows + column span (all columns for row-number selections)
         let (sel_rows, sel_cols): (HashSet<usize>, Vec<usize>) =
             self.sel_rect().map_or_else(Default::default, |(r, c)| (r.into_iter().collect(), c));
@@ -691,12 +713,8 @@ impl Grid {
                         };
                         paint_icon(ui, Rect::from_min_size(pos2(r.left() + 6.0, r.center().y - 8.0), vec2(16.0, 16.0)), icon);
                         let t = text_at(ui, pos2(r.left() + 25.0, r.center().y), Align2::LEFT_CENTER, c, mono(13.0), EDITOR_TEXT);
-                        paint_icon_tinted(
-                            ui,
-                            Rect::from_min_size(pos2(t.right() + 4.0, r.center().y - 8.0), vec2(16.0, 16.0)),
-                            ic::FILTER,
-                            TEXT_MUTED,
-                        );
+                        let fr = Rect::from_min_size(pos2(t.right() + 4.0, r.center().y - 8.0), vec2(16.0, 16.0));
+                        paint_icon_tinted(ui, fr, ic::FILTER, if local_filter.contains_key(c) { LINK } else { TEXT_MUTED });
                         let sr = Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(16.0, 20.0));
                         let dir = sort_state.as_ref().filter(|(sc, _)| sc == c).map(|(_, d)| *d);
                         match dir {
@@ -712,7 +730,11 @@ impl Grid {
                             None => paint_icon(ui, sr, ic::SORT_ARROWS),
                         }
                         let resp = ui.interact(r, id.with(("hdr", j)), Sense::CLICK);
-                        if resp.clicked() {
+                        // registered after the header, so the funnel wins its clicks
+                        let fresp = ui.interact(fr.expand(2.0).intersect(r), id.with(("hdr-filter", j)), Sense::CLICK);
+                        if fresp.clicked() {
+                            open_filter = Some((c.clone(), fr.left_bottom() + vec2(-8.0, 6.0)));
+                        } else if resp.clicked() {
                             let next = match dir {
                                 None => 1,
                                 Some(1) => -1,
@@ -720,6 +742,9 @@ impl Grid {
                             };
                             header_sort = Some((c.clone(), next));
                         }
+                        fresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Local filter {c}")));
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Sort by {c}")));
+                        fresp.on_hover_text("Set Local Filter");
                         resp.on_hover_text(format!("{c}  {}\nClick to sort", types[j]));
                     });
                 }
@@ -920,8 +945,11 @@ impl Grid {
             self.commit_cell(r, &col, text);
             self.grid_focus = true;
         }
+        if let Some((c, at)) = open_filter {
+            self.filter_popup = Some((c, String::new(), at, true));
+        }
         if let Some((c, dir)) = header_sort {
-            if editable {
+            if server {
                 self.server_sort = (dir != 0).then(|| (c.clone(), dir));
                 acts.push(GridAction::Sort(c, dir));
             } else {
@@ -1093,6 +1121,91 @@ impl Grid {
             });
         }
         out.join("\n")
+    }
+
+    /// DataGrip's "Local Filter For 'col'" popup: the column's distinct values with counts; rows whose
+    /// value is unchecked are hidden client-side (nothing checked = no filter).
+    fn local_filter_ui(&mut self, ui: &Ui, id: Id) {
+        let Some((col, mut search, at, fresh)) = self.filter_popup.take() else { return };
+        let Some(rs) = &self.rs else { return };
+        let mut vals: Vec<(String, Option<&Bson>, usize)> = vec![];
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for d in &rs.docs {
+            let v = d.get(&col);
+            let k = filter_key(v);
+            match seen.get(&k) {
+                Some(&i) => vals[i].2 += 1,
+                None => {
+                    seen.insert(k.clone(), vals.len());
+                    vals.push((k, v, 1));
+                }
+            }
+        }
+        let numeric = self.numeric_col(&col);
+        vals.sort_by(|a, b| cmp_cell(numeric, a.1, b.1));
+        let q = search.to_lowercase();
+        let shown: Vec<&(String, Option<&Bson>, usize)> = vals.iter().filter(|v| v.0.to_lowercase().contains(&q)).collect();
+        let mut allowed = self.local_filter.get(&col).cloned().unwrap_or_default();
+        let before = allowed.clone();
+        let matches = self.order.len();
+        let area = egui::Area::new(id.with("local-filter")).order(egui::Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(8).show(ui, |ui| {
+                ui.set_width(300.0);
+                ui.label(egui::RichText::new(format!("Local Filter For '{col}'")).font(bold_font(13.0)).color(TEXT));
+                let te = ui.add(egui::TextEdit::singleline(&mut search).hint_text("Search").font(ui_font(13.0)).desired_width(f32::INFINITY));
+                if fresh {
+                    te.request_focus();
+                }
+                // header checkbox toggles every value matching the search
+                let mut all = !shown.is_empty() && shown.iter().all(|v| allowed.contains(&v.0));
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut all, "Value").changed() {
+                        for v in &shown {
+                            if all { allowed.insert(v.0.clone()) } else { allowed.remove(&v.0) };
+                        }
+                    }
+                    // counts keep clear of the floating scrollbar
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        ui.label("Count")
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show_rows(ui, 22.0, shown.len(), |ui, range| {
+                    for v in &shown[range] {
+                        ui.horizontal(|ui| {
+                            let mut on = allowed.contains(&v.0);
+                            let label = if v.0.is_empty() { "<empty>" } else { &v.0 };
+                            if ui.checkbox(&mut on, label).changed() {
+                                if on { allowed.insert(v.0.clone()) } else { allowed.remove(&v.0) };
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(12.0);
+                                ui.label(egui::RichText::new(v.2.to_string()).color(TEXT_SECONDARY))
+                            });
+                        });
+                    }
+                });
+                ui.separator();
+                let status = if allowed.is_empty() { "Select a checkbox to filter rows".to_string() } else { format!("Number of matches {matches}") };
+                ui.label(egui::RichText::new(status).size(11.5).color(TEXT_SECONDARY));
+            });
+        });
+        if allowed != before {
+            if allowed.is_empty() {
+                self.local_filter.remove(&col);
+            } else {
+                self.local_filter.insert(col.clone(), allowed);
+            }
+            self.reorder();
+            self.sel = None;
+            self.anchor = None;
+        }
+        let r = area.response.rect;
+        let outside = ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !r.contains(p)));
+        if !ui.input(|i| i.key_pressed(Key::Escape)) && (fresh || !outside) {
+            self.filter_popup = Some((col, search, at, false));
+        }
     }
 
     /// Current value of a cell including a pending edit, as editor text.
@@ -1720,6 +1833,11 @@ pub fn plain(v: &Bson) -> String {
     }
 }
 
+/// Value a local filter matches on: the cell's display text (`<missing>` for an absent field).
+fn filter_key(v: Option<&Bson>) -> String {
+    v.map_or("<missing>".into(), plain)
+}
+
 /// Text placed in the inline editor; parsed back as a JS literal unless the column is a string.
 pub fn edit_text(v: &Bson) -> String {
     match v {
@@ -1882,6 +2000,15 @@ fn cmp_bson(a: Option<&Bson>, b: Option<&Bson>) -> std::cmp::Ordering {
             _ => plain(x).cmp(&plain(y)),
         },
     }
+}
+
+/// `cmp_bson`, with a SQL numeric column's text compared as numbers (NULL first).
+fn cmp_cell(numeric: bool, a: Option<&Bson>, b: Option<&Bson>) -> std::cmp::Ordering {
+    if !numeric {
+        return cmp_bson(a, b);
+    }
+    let n = |v: Option<&Bson>| v.and_then(Bson::as_str).and_then(|s| s.parse::<f64>().ok());
+    n(a).partial_cmp(&n(b)).unwrap_or(std::cmp::Ordering::Equal)
 }
 
 /// Text view content: Extended JSON array, keys in column order, `{"$oid": …}` wrappers inline.

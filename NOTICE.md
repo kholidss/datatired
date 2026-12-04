@@ -6,7 +6,7 @@
   `disconnect`, `console`, `table`, `jump`, `output`, `sort`, `sortArrows`, `newCollection`,
   `chart`, `folder`, `stopDisabled`, `database`, `schema`, `column`, `columnKey`,
   `columnNotNull`, `key`, `keyPrimary`, `foreignKey`, `view`, `sequence`, `check`, `sql`, `dataSource`, `cloud`,
-  `template`, `plug`, `ddlSource`, `driver`, `virtualView`, `sqlGenerator` and `editOnSelection`, which were drawn
+  `template`, `plug`, `ddlSource`, `driver`, `virtualView`, `sqlGenerator`, `editOnSelection`, `pin`, `splitVertically` and `splitHorizontally`, which were drawn
   for this project.
 - `assets/fonts/JetBrainsMono-*.ttf` — JetBrains Mono, SIL Open Font License 1.1.
 - `assets/fonts/Inter-*.otf` — Inter, SIL Open Font License 1.1.

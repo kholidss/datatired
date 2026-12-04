@@ -900,22 +900,35 @@ fn leak_kind(t: &str) -> &'static str {
     }
 }
 
-/// Read-only highlighted text with gutter (grid Text view).
+/// Read-only highlighted text with gutter (grid Text view); selectable and copyable (⌘A, ⌘C).
 pub fn code_view(ui: &mut Ui, id: Id, text: &str, lang: Lang) {
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, ISLAND);
     let lines = text.lines().count();
     let gw = gutter_width(lines);
     let cw = char_w(ui);
-    let galley = ui.fonts_mut(|f| f.layout_job(highlight(text, lang)));
     egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
-        let size = vec2(gw + galley.size().x + 40.0, galley.size().y + 8.0).max(rect.size());
-        let (r, _) = ui.allocate_exact_size(size, Sense::click());
-        let pos = pos2(r.left() + gw + 6.0, r.top() + 4.0);
-        ui.painter().vline(pos.x + MARGIN_COLS * cw, ui.clip_rect().y_range(), Stroke::new(1.0, GRID_LINE));
-        // indent guides like the IDE (every 2 spaces of leading indentation)
-        paint_gutter(ui, Rect::from_min_size(r.min, vec2(gw, r.height())), &galley, pos, None, &[]);
-        ui.painter().galley(pos, galley.clone(), EDITOR_TEXT);
+        let margin_line = ui.painter().add(Shape::Noop);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (gutter, _) = ui.allocate_exact_size(vec2(gw, (lines as f32 * LINE_H).max(rect.height())), Sense::hover());
+            let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _w: f32| ui.fonts_mut(|f| f.layout_job(highlight(buf.as_str(), lang)));
+            // a `&str` buffer makes the TextEdit read-only but still selectable
+            let mut buf = text;
+            let te = egui::TextEdit::multiline(&mut buf)
+                .id(id)
+                .font(mono(13.0))
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 6, right: 0, top: 4, bottom: 0 }))
+                .code_editor()
+                .desired_width(f32::INFINITY)
+                .min_size(vec2(rect.width() - gw - 4.0, rect.height()))
+                .background_color(Color32::TRANSPARENT)
+                .layouter(&mut layouter)
+                .show(ui);
+            let mx = te.galley_pos.x + MARGIN_COLS * cw;
+            ui.painter().set(margin_line, Shape::vline(mx, ui.clip_rect().y_range(), Stroke::new(1.0, GRID_LINE)));
+            paint_gutter(ui, gutter, &te.galley, te.galley_pos, None, &[]);
+        });
     });
 }
 

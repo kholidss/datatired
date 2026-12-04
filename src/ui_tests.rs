@@ -474,6 +474,25 @@ fn copied(h: &Harness<'_, App>) -> Option<String> {
     })
 }
 
+/// Rows of the grid on screen, read through its Text view (⌘A ⌘C), then back to Table.
+fn grid_rows(h: &mut Harness<'_, App>) -> Vec<serde_json::Value> {
+    let view_as = |h: &mut Harness<'_, App>, v: &str| {
+        h.get_by_label("View as").click();
+        settle(h);
+        h.query_all_by_label(v).last().unwrap().click();
+        settle(h);
+    };
+    view_as(h, "Text");
+    let r = h.get_by_label("View as").rect();
+    click_at(h, Pos2::new(r.left() - 400.0, r.bottom() + 60.0));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Copy);
+    h.step();
+    let json = copied(h).unwrap_or_default();
+    view_as(h, "Table");
+    serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"))
+}
+
 fn right_click(h: &mut Harness<'_, App>, pos: Pos2) {
     h.event(egui::Event::PointerMoved(pos));
     h.event(egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
@@ -610,6 +629,37 @@ fn postgres_explorer_data_editor_console_flow() {
     let clone = items.last().unwrap().clone();
     assert!(clone.0 > 4 && items[..3].iter().any(|r| (r.1, &r.2) == (clone.1, &clone.2)), "cloned with a new id: {items:?}");
 
+    // Text view is selectable: ⌘A ⌘C copies the JSON
+    h.get_by_label("View as").click();
+    settle(&mut h);
+    h.get_by_label("Text").click();
+    settle(&mut h);
+    click_at(&mut h, Pos2::new(600.0, 220.0));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Copy);
+    h.step();
+    let json = copied(&h).unwrap_or_default();
+    assert!(json.starts_with('[') && json.contains("\"id\": \"1\""), "{json}");
+
+    // tab context menu like DataGrip: Pin Tab, then Close All Tabs spares the pinned one
+    let tab = |h: &Harness<'_, App>, t: &str| h.get_by_label(&format!("{t} [datatired-pg@localhost]")).rect().center();
+    let at = tab(&h, "customers");
+    right_click(&mut h, at);
+    shot(&mut h, "pg-05c-tab-menu.png");
+    h.get_by_label("Pin Tab").click();
+    settle(&mut h);
+    let at = tab(&h, "items");
+    right_click(&mut h, at);
+    h.get_by_label("Close All Tabs").click();
+    settle(&mut h);
+    assert!(h.query_by_label("items [datatired-pg@localhost]").is_none(), "closed");
+    assert!(h.query_by_label("customers [datatired-pg@localhost]").is_some(), "pinned tab kept");
+    let at = tab(&h, "customers");
+    right_click(&mut h, at);
+    h.get_by_label("Copy Path/Reference").click();
+    h.step();
+    assert_eq!(copied(&h).as_deref(), Some("public.customers"));
+
     // console: ⌘⇧L on the database → `.sql` console on datatired.public, ⌘↩ runs the statement
     explorer_node(&h, "datatired").click();
     h.step();
@@ -621,6 +671,27 @@ fn postgres_explorer_data_editor_console_flow() {
     wait(&mut h, "console result", |h| h.query_by_label("datatired.public.customers").is_some());
     settle(&mut h);
     shot(&mut h, "pg-06-console.png");
+    // console result sorts client-side like DataGrip (it's editable: one table with its key), numbers by value
+    h.get_by_label("Sort by balance").click();
+    settle(&mut h);
+    h.get_by_label("Sort by balance").click();
+    settle(&mut h);
+    let rows = grid_rows(&mut h);
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!((ids.len(), ids[0], ids[13]), (14, "99", "43"), "balance descending: {ids:?}");
+    // header funnel: DataGrip's local filter popup, checked values stay visible
+    h.get_by_label("Local filter balance").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Select a checkbox to filter rows").is_some());
+    h.get_by_label("537.50").click();
+    settle(&mut h);
+    shot(&mut h, "pg-06b-local-filter.png");
+    assert!(h.query_by_label("Number of matches 1").is_some());
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    assert!(h.query_by_label("Local Filter For 'balance'").is_none(), "closed");
+    let rows = grid_rows(&mut h);
+    assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["43"]);
     assert!(h.query_all_by_label("console [datatired-pg@localhost]").count() >= 2, "console tab + file under its connection");
     let console = crate::config::console_files(2);
     assert!(console.iter().any(|p| p.extension().is_some_and(|e| e == "sql")), "{console:?}");

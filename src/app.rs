@@ -406,6 +406,9 @@ pub enum ProjectCmd {
     Switch(PathBuf),
     Close(PathBuf),
     RemoveRecent(PathBuf),
+    CheckUpdates,
+    ToggleAutoUpdate,
+    RestartToUpdate,
 }
 
 /// Everything shown for one open project (DataGrip: one project window).
@@ -415,6 +418,9 @@ pub struct Workspace {
     pub shell: Vec<ProjectEntry>,
     /// Request for the multi-project shell (switch / open / close a project).
     pub cmd: Option<ProjectCmd>,
+    /// Shell update state for the ⚙ menu: auto-update setting, version installed and awaiting a restart.
+    pub auto_update: bool,
+    pub update_ready: Option<String>,
     cfg: config::Config,
     sources: Vec<Source>,
     tabs: Vec<Tab>,
@@ -500,6 +506,8 @@ impl Workspace {
         Workspace {
             project,
             shell: vec![],
+            auto_update: false,
+            update_ready: None,
             cmd: None,
             cfg,
             sources,
@@ -1390,8 +1398,29 @@ impl Workspace {
                 self.show_files = !self.show_files;
             }
         });
-        row_ui(ui, Rect::from_min_max(pos2(rect.right() - 80.0, rect.top() + 6.0), rect.max - vec2(8.0, 6.0)), |ui| {
+        row_ui(ui, Rect::from_min_max(pos2(rect.right() - 90.0, rect.top() + 6.0), rect.max - vec2(8.0, 6.0)), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // IntelliJ New UI's "IDE and Project Settings" gear: where Check for Updates… lives off macOS
+                let gear = icon_btn(ui, ic::SETTINGS, "IDE and Project Settings");
+                let mut cmd = None;
+                egui::Popup::menu(&gear).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                    ui.set_min_width(220.0);
+                    if let Some(v) = &self.update_ready {
+                        if menu_item(ui, None, &format!("Restart to Update to {v}"), "", true) {
+                            cmd = Some(ProjectCmd::RestartToUpdate);
+                        }
+                        ui.separator();
+                    }
+                    if menu_item(ui, None, "Check for Updates…", "", true) {
+                        cmd = Some(ProjectCmd::CheckUpdates);
+                    }
+                    if crate::update::supported() && menu_check(ui, "Update Automatically", self.auto_update) {
+                        cmd = Some(ProjectCmd::ToggleAutoUpdate);
+                    }
+                });
+                if cmd.is_some() {
+                    self.cmd = cmd;
+                }
                 if icon_btn(ui, ic::SEARCH, "Search Everywhere  ⌘⇧O").clicked() {
                     self.search = Some(String::new());
                 }

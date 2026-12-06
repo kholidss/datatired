@@ -134,6 +134,9 @@ pub struct Grid {
     /// Other corner of a range selection (shift-click / shift-arrows); `None` = just `sel`.
     anchor: Option<(usize, usize)>,
     editing: Option<(usize, usize, String, bool)>,
+    /// The editor opens with the whole value selected (double-click, ↩, F2); one started by typing
+    /// holds just the typed text, caret after it.
+    edit_select_all: bool,
     pub edits: HashMap<(usize, String), String>,
     pub added: Vec<HashMap<String, String>>,
     /// Per added row: the values it was cloned from (Clone Row), for display and value types.
@@ -662,11 +665,15 @@ impl Grid {
 
         let mut sel_rect: Option<Rect> = None;
         let mut pinned: Vec<(egui::Rangef, String, bool)> = vec![];
+        let select_all = self.edit_select_all;
+        let mut edit_cell: Option<Rect> = None;
+        let mut tab_move: Option<bool> = None;
         let mut h_area = egui::ScrollArea::horizontal().id_salt(id.with("h")).auto_shrink([false, false]);
         if let Some(x) = self.h_scroll.take() {
             h_area = h_area.horizontal_scroll_offset(x);
         }
         let h_out = h_area.show(ui, |ui| {
+            let table_top = ui.max_rect().top();
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             // TableBuilder paints full-height column resize lines with these strokes; the grid draws
             // its own separators per cell so they stop at the last row, like the IDE
@@ -801,23 +808,9 @@ impl Grid {
                             ui.painter().rect_filled(r, 0.0, bg);
                             ui.painter().vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, GRID_LINE));
                             ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, GRID_LINE));
-                            if let Some((er, ec, buf, first)) = editing.as_mut().filter(|(er, ec, _, _)| *er == data_row && *ec == j) {
-                                let te = egui::TextEdit::singleline(buf)
-                                    .id(id.with(("cell-edit", *er, *ec)))
-                                    .font(mono(13.0))
-                                    .frame(egui::Frame::NONE)
-                                    .desired_width(r.width() - 8.0)
-                                    .margin(egui::Margin::symmetric(5, 0));
-                                let out = ui.put(r.shrink2(vec2(1.0, 2.0)), te);
-                                if *first {
-                                    out.request_focus();
-                                    *first = false;
-                                }
-                                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                    cancel_edit = true;
-                                } else if out.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)) {
-                                    commit = Some((*er, cols[*ec].clone(), buf.clone()));
-                                }
+                            if editing.as_ref().is_some_and(|(er, ec, _, _)| *er == data_row && *ec == j) {
+                                // drawn after all rows, so it can widen over the cells to its right
+                                edit_cell = Some(r);
                                 return;
                             }
                             let pending = edits.get(&(data_row, c.clone()));
@@ -892,6 +885,61 @@ impl Grid {
                     row.col(|_| {});
                 });
             });
+            if let (Some(cell), Some((er, ec, buf, first))) = (edit_cell, editing.as_mut()) {
+                // DataGrip's cell editor: borderless on the editor background, text where the cell showed
+                // it, widening over the next cells while the value doesn't fit (ResizableCellEditorsSupport)
+                let clip = Rect::from_min_max(pos2(ui.clip_rect().left(), table_top + HEADER_H), ui.clip_rect().max);
+                let text_w = ui.fonts_mut(|f| f.layout_no_wrap(buf.clone(), mono(13.0), EDITOR_TEXT).size().x);
+                let w = (text_w + 20.0).min(clip.right() - cell.left()).max(cell.width() - 1.0);
+                let rect = Rect::from_min_size(cell.min, vec2(w, cell.height() - 1.0));
+                ui.painter().with_clip_rect(clip).rect_filled(rect, 0.0, ISLAND);
+                let te_id = id.with(("cell-edit", *er, *ec));
+                // whole value selected, caret at its start; a typed start keeps the caret after the text.
+                // Set before showing (keys of this frame go to the editor) and again after (undoes the
+                // word selection of the double click that opened it).
+                let place = |ui: &Ui, n: usize| {
+                    let mut st = egui::TextEdit::load_state(ui.ctx(), te_id).unwrap_or_default();
+                    let range = if select_all {
+                        egui::text::CCursorRange::two(egui::text::CCursor::new(n), egui::text::CCursor::new(0))
+                    } else {
+                        egui::text::CCursorRange::one(egui::text::CCursor::new(n))
+                    };
+                    st.cursor.set_char_range(Some(range));
+                    st.store(ui.ctx(), te_id);
+                };
+                let opening = *first;
+                if opening {
+                    ui.memory_mut(|m| m.request_focus(te_id));
+                    place(ui, buf.chars().count());
+                }
+                let te = egui::TextEdit::singleline(buf)
+                    .id(te_id)
+                    .font(mono(13.0))
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 7, right: 7, top: 0, bottom: 0 }))
+                    .background_color(Color32::TRANSPARENT)
+                    .min_size(rect.size())
+                    .desired_width(rect.width())
+                    .vertical_align(Align::Center)
+                    // ⇥ ends the edit (below) instead of moving egui's focus
+                    .lock_focus(true);
+                let prev_clip = ui.clip_rect();
+                ui.set_clip_rect(clip);
+                let out = ui.put(rect, te);
+                ui.set_clip_rect(prev_clip);
+                if opening {
+                    place(ui, buf.chars().count());
+                    ui.ctx().request_repaint();
+                    *first = false;
+                }
+                let (esc, enter, tab, shift) =
+                    ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter), i.key_pressed(Key::Tab), i.modifiers.shift));
+                if esc {
+                    cancel_edit = true;
+                } else if out.lost_focus() || enter || tab {
+                    tab_move = tab.then_some(shift);
+                    commit = Some((*er, cols[*ec].clone(), buf.clone()));
+                }
+            }
         });
         if h_out.state.offset.x > 0.5 {
             // row numbers stay pinned while scrolling horizontally
@@ -942,8 +990,22 @@ impl Grid {
             self.grid_focus = true;
         } else if let Some((r, col, text)) = commit {
             self.editing = None;
+            let c = cols.iter().position(|x| *x == col);
             self.commit_cell(r, &col, text);
             self.grid_focus = true;
+            // ⇥ / ⇧⇥: on to the next / previous cell, wrapping rows (JTable's selectNextColumnCell)
+            if let (Some(back), Some(c)) = (tab_move, c) {
+                let (k, n) = (self.pos(r), cols.len());
+                let (k, c) = match back {
+                    false if c + 1 < n => (k, c + 1),
+                    false if k + 1 < total_rows => (k + 1, 0),
+                    true if c > 0 => (k, c - 1),
+                    true if k > 0 => (k - 1, n - 1),
+                    _ => (k, c),
+                };
+                self.select(rows_at(&self.order, ndocs, k), c, false);
+                self.scroll_to_sel = true;
+            }
         }
         if let Some((c, at)) = open_filter {
             self.filter_popup = Some((c, String::new(), at, true));
@@ -1010,6 +1072,17 @@ impl Grid {
             if (enter || f2) && editable && c != usize::MAX && self.sel.is_some() {
                 self.begin_edit(r, c);
             }
+            // typing on a cell starts its editor with just the typed text, like DataGrip
+            let typed: String = ui.input(|i| {
+                i.events.iter().filter_map(|e| if let egui::Event::Text(t) = e { Some(t.as_str()) } else { None }).collect()
+            });
+            if !typed.is_empty() && editable && c != usize::MAX && self.sel.is_some() && !self.deleted.contains(&r) {
+                self.begin_edit(r, c);
+                if let Some(e) = self.editing.as_mut() {
+                    e.2 = typed;
+                }
+                self.edit_select_all = false;
+            }
             if del && editable {
                 self.delete_selected();
             }
@@ -1037,6 +1110,7 @@ impl Grid {
             self.edits.get(&(r, col.clone())).cloned().unwrap_or_else(|| rs.docs[r].get(col).map(edit_text).unwrap_or_default())
         };
         self.editing = Some((r, c, text, true));
+        self.edit_select_all = true;
     }
 
     fn commit_cell(&mut self, r: usize, col: &str, text: String) {

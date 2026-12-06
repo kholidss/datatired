@@ -15,6 +15,7 @@ mod projects;
 mod theme;
 #[cfg(test)]
 mod ui_tests;
+mod update;
 mod widgets;
 
 /// Tests that point HOME at a temp dir run one at a time.

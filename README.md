@@ -13,6 +13,10 @@ The script checks that you are on macOS/arm64, downloads the latest release from
 verifies its SHA-256 checksum and puts `DataTired.app` in `/Applications`
 (or `~/Applications` when `/Applications` is not writable). Run it again to update.
 
+- **Update from the app:** *Check for Updates…* in the DataTired menu (macOS) or the ⚙ menu at the top
+  right (all systems) downloads the latest release, checks its SHA-256 and restarts; *Update
+  Automatically* installs new releases in the background at startup (macOS arm64 and Windows x64 builds).
+
 - **Specific version:** `curl -fsSL …/install.sh | DATATIRED_VERSION=v0.1.0 sh`
 - **Uninstall:** `rm -rf /Applications/DataTired.app`
 

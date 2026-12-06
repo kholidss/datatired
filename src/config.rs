@@ -426,7 +426,7 @@ pub fn home() -> PathBuf {
 }
 
 /// A command without a console window flashing up on Windows.
-fn quiet(program: &str) -> std::process::Command {
+pub fn quiet(program: &str) -> std::process::Command {
     #[allow(unused_mut)]
     let mut c = std::process::Command::new(program);
     #[cfg(windows)]
@@ -543,6 +543,8 @@ pub struct Registry {
     pub recent: Vec<RecentProject>,
     pub open: Vec<String>,
     pub active: Option<String>,
+    /// Install new releases in the background at startup (Check for Updates… dialog, ⚙ menu).
+    pub auto_update: bool,
 }
 
 impl Registry {

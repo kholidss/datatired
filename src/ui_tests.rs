@@ -443,6 +443,10 @@ fn multi_project_widget() {
 
 /// App whose default project has only `datatired-pg@localhost` (password in the credentials file).
 fn pg_harness() -> Harness<'static, App> {
+    pg_harness_with(0.25)
+}
+
+fn pg_harness_with(step_dt: f32) -> Harness<'static, App> {
     harness_with(
         || {
             use crate::config::{Auth, Config, DataSource, Driver};
@@ -462,7 +466,7 @@ fn pg_harness() -> Harness<'static, App> {
             );
             crate::config::set_password(2, "password");
         },
-        0.25,
+        step_dt,
     )
 }
 
@@ -660,6 +664,7 @@ fn postgres_explorer_data_editor_console_flow() {
     h.step();
     assert_eq!(copied(&h).as_deref(), Some("public.customers"));
 
+
     // console: ⌘⇧L on the database → `.sql` console on datatired.public, ⌘↩ runs the statement
     explorer_node(&h, "datatired").click();
     h.step();
@@ -706,6 +711,68 @@ fn postgres_explorer_data_editor_console_flow() {
 }
 
 #[test]
+fn postgres_cell_editor_like_datagrip() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if pg_client().is_none() {
+        return eprintln!("skipped: no local postgres with the datatired database");
+    }
+    // real frame times, so two taps make a double click
+    let mut h = pg_harness_with(1.0 / 60.0);
+    explorer_node(&h, "datatired-pg@localhost").click();
+    h.step();
+    h.key_press(Key::ArrowRight);
+    wait(&mut h, "databases", |h| h.query_by_label("datatired").is_some());
+    h.get_by_label("datatired").click();
+    h.step();
+    h.key_press(Key::ArrowRight);
+    wait(&mut h, "schemas", |h| h.query_by_label("public").is_some());
+    h.get_by_label("public").click();
+    h.step();
+    h.key_press(Key::ArrowRight);
+    wait(&mut h, "tables folder", |h| h.query_by_label("tables").is_some());
+    h.key_press(Key::ArrowDown);
+    h.step();
+    h.key_press(Key::ArrowRight);
+    wait(&mut h, "customers", |h| h.query_by_label("customers").is_some());
+    h.get_by_label("customers").click();
+    h.step();
+    h.key_press(Key::Enter);
+    wait(&mut h, "rows", |h| h.query_by_label("Sort by email").is_some());
+    settle(&mut h);
+    // double-click opens DataGrip's cell editor: the whole value selected, not the word under the pointer
+    let email = h.get_by_label("Sort by email").rect();
+    let cell = Pos2::new(email.center().x, email.bottom() + 13.0);
+    h.run_steps(60);
+    tap(&mut h, cell);
+    tap(&mut h, cell);
+    settle(&mut h);
+    shot(&mut h, "pg-cell-editor.png");
+    h.event(egui::Event::Copy);
+    h.step();
+    assert_eq!(copied(&h).as_deref(), Some("customer1@example.com"), "whole value selected");
+    // typing replaces it; a value wider than the column widens the editor over the next cells
+    type_chars(&mut h, "someone.with.a.rather.long.address@example.com");
+    settle(&mut h);
+    shot(&mut h, "pg-cell-editor-wide.png");
+    // ⇥ commits and moves to the next cell (age), like DataGrip
+    h.key_press(Key::Tab);
+    settle(&mut h);
+    h.event(egui::Event::Copy);
+    h.step();
+    assert_eq!(copied(&h).as_deref(), Some("19"), "next cell selected");
+    // typing on a selected cell starts its editor with just the typed text
+    type_chars(&mut h, "77");
+    settle(&mut h);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(egui::Event::Copy);
+    h.step();
+    assert_eq!(copied(&h).as_deref(), Some("77"));
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    shot(&mut h, "pg-cell-editor-pending.png");
+}
+
+#[test]
 fn new_menu_like_datagrip() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = harness();
@@ -723,6 +790,28 @@ fn new_menu_like_datagrip() {
     settle(&mut h);
     assert!(h.query_by_label("Test Connection").is_some(), "Data Sources dialog with a new PostgreSQL source");
     shot(&mut h, "31-new-postgres-source.png");
+}
+
+#[test]
+fn check_for_updates_from_settings_menu() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness();
+    h.get_by_label("IDE and Project Settings").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Update Automatically").is_some(), "auto-update switch (macOS arm64 / Windows x64 builds)");
+    h.get_by_label("Check for Updates…").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Check for Updates").is_some(), "dialog");
+    // this build is the latest release; offline the check fails instead
+    let latest = format!("You already have the latest version of DataTired ({}).", crate::update::CURRENT);
+    wait(&mut h, "update check", |h| h.query_by_label(&latest).is_some() || h.query_by_label("Update failed").is_some());
+    shot(&mut h, "32-check-for-updates.png");
+    h.get_by_label("Update automatically").click();
+    settle(&mut h);
+    assert!(crate::config::load_registry().auto_update, "saved with the projects registry");
+    h.get_by_label("Close").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Check for Updates").is_none(), "closed");
 }
 
 /// Press + release in one frame (one step).

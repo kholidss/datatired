@@ -1242,6 +1242,42 @@ pub fn split_qual(q: &str) -> (String, String) {
     (parts.pop().unwrap_or_default(), name)
 }
 
+/// DataGrip's New › Database form (PostgreSQL). Empty fields keep the server default.
+#[derive(Default, Clone)]
+pub struct NewDb {
+    pub name: String,
+    pub owner: String,
+    pub template: String,
+    pub encoding: String,
+    pub collate: String,
+    pub ctype: String,
+    pub tablespace: String,
+    pub limit: String,
+}
+
+impl NewDb {
+    pub fn sql(&self) -> String {
+        let mut s = format!("CREATE DATABASE {}", ident(self.name.trim()));
+        for (kw, v, quoted) in [
+            ("OWNER", &self.owner, false),
+            ("TEMPLATE", &self.template, false),
+            ("ENCODING", &self.encoding, true),
+            ("LC_COLLATE", &self.collate, true),
+            ("LC_CTYPE", &self.ctype, true),
+            ("TABLESPACE", &self.tablespace, false),
+        ] {
+            let v = v.trim();
+            if !v.is_empty() {
+                s += &format!("\n    {kw} = {}", if quoted { lit(v) } else { ident(v) });
+            }
+        }
+        if let Ok(n) = self.limit.trim().parse::<i32>() {
+            s += &format!("\n    CONNECTION LIMIT = {n}");
+        }
+        s + ";"
+    }
+}
+
 /// String literal (`standard_conforming_strings`, the default since 9.1).
 pub fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
@@ -1368,6 +1404,16 @@ pub fn split_sql(src: &str) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn new_db_sql() {
+        let mut d = super::NewDb { name: "My Db".into(), ..Default::default() };
+        assert_eq!(d.sql(), "CREATE DATABASE \"My Db\";");
+        d.owner = "postgres".into();
+        d.encoding = "UTF8".into();
+        d.limit = "-1".into();
+        assert_eq!(d.sql(), "CREATE DATABASE \"My Db\"\n    OWNER = postgres\n    ENCODING = 'UTF8'\n    CONNECTION LIMIT = -1;");
+    }
+
     use super::*;
     use std::sync::mpsc::channel;
 

@@ -231,6 +231,8 @@ enum Action {
     Drop(u64, String, Option<String>),
     Rename(u64, String, String),
     Create(u64, String),
+    /// New › Database (PostgreSQL).
+    NewDatabase(u64),
     /// SQL Scripts › SQL Generator… / Generate DDL to Clipboard / … to Query Console.
     Ddl(u64, String, String, DdlTo),
     /// Modify Table… (PostgreSQL).
@@ -454,6 +456,8 @@ pub struct Workspace {
     picker: Option<Receiver<Option<String>>>,
     schema_popup: Option<(u64, egui::Pos2)>,
     ask: Option<Ask>,
+    /// New › Database form: data source + fields.
+    newdb: Option<(u64, pg::NewDb)>,
     confirm: Option<Confirm>,
     test_conn: Option<Conn>,
     status: Option<String>,
@@ -539,6 +543,7 @@ impl Workspace {
             picker: None,
             schema_popup: None,
             ask: None,
+newdb: None,
             confirm: None,
             test_conn: None,
             status: None,
@@ -1067,6 +1072,7 @@ impl Workspace {
                 let name = if self.driver(ds) == Driver::Postgres { pg::split_qual(&coll).1 } else { coll.clone() };
                 self.ask = Some(Ask::Rename(ds, db, coll, name))
             }
+            Action::NewDatabase(ds) => self.newdb = Some((ds, pg::NewDb::default())),
             Action::Create(ds, db) => self.ask = Some(Ask::Create(ds, db, String::new())),
             Action::Modify(ds, db, coll) => {
                 let name = self.sources.iter().find(|s| s.ds.id == ds).map_or(String::new(), |s| s.ds.name.clone());
@@ -2942,6 +2948,61 @@ impl Workspace {
         );
     }
 
+    /// DataGrip's New Database form with the generated SQL underneath.
+    fn newdb_dialog(&mut self, ctx: &egui::Context) {
+        let Some((ds, f)) = &mut self.newdb else { return };
+        let mut done: Option<bool> = None;
+        let modal = egui::Modal::new(Id::new("newdb"))
+            .frame(egui::Frame::new().fill(POPUP_BG).stroke(Stroke::new(1.0, POPUP_BORDER)).corner_radius(10).inner_margin(20));
+        let r = modal.show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(egui::RichText::new("New Database").font(bold_font(14.0)));
+            ui.add_space(8.0);
+            egui::Grid::new("newdb_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                let row = |ui: &mut Ui, label: &str, v: &mut String, hint: &str| {
+                    ui.label(egui::RichText::new(label).color(TEXT_SECONDARY));
+                    let r = ui.add(egui::TextEdit::singleline(v).hint_text(hint).desired_width(320.0));
+                    ui.end_row();
+                    r
+                };
+                row(ui, "Name:", &mut f.name, "").request_focus();
+                row(ui, "Owner:", &mut f.owner, "default");
+                row(ui, "Template:", &mut f.template, "template1");
+                row(ui, "Encoding:", &mut f.encoding, "UTF8");
+                row(ui, "Collate:", &mut f.collate, "default");
+                row(ui, "CType:", &mut f.ctype, "default");
+                row(ui, "Tablespace:", &mut f.tablespace, "pg_default");
+                row(ui, "Connection limit:", &mut f.limit, "-1");
+            });
+            ui.add_space(10.0);
+            let mut sql = if f.name.trim().is_empty() { String::new() } else { f.sql() };
+            ui.add(egui::TextEdit::multiline(&mut sql).font(egui::TextStyle::Monospace).desired_width(420.0).desired_rows(4).interactive(false));
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_btn(ui, "Execute").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    done = Some(true);
+                }
+                if ui.add(egui::Button::new("Cancel").min_size(vec2(72.0, 28.0))).clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if r.should_close() {
+            done = done.or(Some(false));
+        }
+        let ds = *ds;
+        match done {
+            Some(true) if f.name.trim().is_empty() => {}
+            Some(true) => {
+                let sql = f.sql();
+                self.newdb = None;
+                self.send(ds, Req::Command { db: String::new(), cmd: doc! {"sql": sql} }, Pending::Cmd(ds, String::new()));
+            }
+            Some(false) => self.newdb = None,
+            None => {}
+        }
+    }
+
     fn ask_dialog(&mut self, ctx: &egui::Context) {
         let pg = match &self.ask {
             Some(Ask::Drop(ds, ..) | Ask::Rename(ds, ..) | Ask::Create(ds, ..)) => self.driver(*ds) == Driver::Postgres,
@@ -3683,6 +3744,12 @@ fn new_menu(ui: &mut Ui, acts: &mut Vec<Action>, ds: Option<u64>, db: Option<&St
         acts.push(Action::Create(ds, db.clone()));
     }
     ui.separator();
+    if let Some(ds) = ds
+        && !mongo
+        && menu_item(ui, Some(ic::DATABASE), "Database", "", true)
+    {
+        acts.push(Action::NewDatabase(ds));
+    }
     if context {
         menu_item(ui, Some(ic::VIRTUAL_VIEW), "Virtual View", "", false);
         ui.separator();
@@ -3818,6 +3885,7 @@ impl Workspace {
         let modal = self.modal_open();
         self.dialog(&ctx);
         self.ask_dialog(&ctx);
+        self.newdb_dialog(&ctx);
         self.confirm_dialog(&ctx);
         self.history_dialog(&ctx);
         self.search_popup(&ctx);
